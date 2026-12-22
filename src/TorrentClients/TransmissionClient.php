@@ -27,14 +27,14 @@ class TransmissionClient extends TorrentClientBase
 
     public function add($torrent)
     {
-        $response = $this->execute("torrent-add", array("filename"=>$torrent));
-        foreach(json_decode($response)->arguments as $k=>$v) return $v->hashString;
+        $arguments = $this->execute("torrent-add", array("filename"=>$torrent));
+        foreach($arguments as $k=>$v) return $v->hashString;
     }
 
     public function check($hashString)
     {
-        $response = $this->execute("torrent-get", array("fields"=>["id", "hashString", "status", "magnetLink", "torrentFile"]));
-        $torrentList = json_decode($response)->arguments->torrents;
+        $arguments = $this->execute("torrent-get", array("fields"=>["id", "hashString", "status", "magnetLink", "torrentFile"]));
+        $torrentList = $arguments->torrents ?? [];
         foreach($torrentList as $torrent)
         {
             if($hashString == $torrent->hashString)
@@ -48,8 +48,8 @@ class TransmissionClient extends TorrentClientBase
 
     public function remove($hashString)
     {
-        $response = $this->execute("torrent-get", array("fields"=>["id", "hashString", "status", "magnetLink", "torrentFile"]));
-        $torrentList = json_decode($response)->arguments->torrents;
+        $arguments = $this->execute("torrent-get", array("fields"=>["id", "hashString", "status", "magnetLink", "torrentFile"]));
+        $torrentList = $arguments->torrents ?? [];
 
         foreach($torrentList as $torrent)
         {
@@ -60,24 +60,49 @@ class TransmissionClient extends TorrentClientBase
         }
     }
 
+    /**
+     * One call in Transmission's own RPC format (`method`, `arguments`;
+     * the reply is `result: "success"` with `arguments`). The request must
+     * not carry a `jsonrpc` member: Transmission 4.1 and later read such a
+     * request as JSON-RPC 2.0, whose methods are named differently
+     * (`torrent_get`), and answer "Method not found".
+     *
+     * @return \stdClass the reply's `arguments`
+     * @throws \RuntimeException when the daemon does not answer or refuses the call
+     */
     private function execute($method, $args)
     {
         $req = new \stdClass;
-        $req->id = rand();
-        $req->jsonrpc = "2.0";
         $req->method = $method;
         $req->arguments = $args;
 
         $opts = array('http' =>
             array(
                 'method'  => 'POST',
-                'header'  => $this->headers,
-                'content' => json_encode($req)
+                'header'  => $this->headers ?? "Content-type: application/json",
+                'content' => json_encode($req),
+                'ignore_errors' => true,
+                'timeout' => 30,
             )
         );
 
         $context = stream_context_create($opts);
-        $response = file_get_contents($this->rpc_url, false, $context);
-        return $response;
+        $response = @file_get_contents($this->rpc_url, false, $context);
+        if($response === false)
+        {
+            throw new \RuntimeException("Transmission did not answer $method at {$this->rpc_url}.");
+        }
+
+        $reply = json_decode($response);
+        if(!is_object($reply) || ($reply->result ?? null) !== "success")
+        {
+            $status = $http_response_header[0] ?? "no status";
+            $said = is_object($reply) ? ($reply->result ?? $reply->error->message ?? null) : null;
+            $said = is_string($said) ? ": ".substr($said, 0, 200) : "";
+            throw new \RuntimeException("Transmission refused $method ($status)$said");
+        }
+
+        $arguments = $reply->arguments ?? null;
+        return is_object($arguments) ? $arguments : new \stdClass;
     }
 }
